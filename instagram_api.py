@@ -32,6 +32,28 @@ HEADERS = {
 PROFILE_DOC_ID = "27234427476213202"
 SHORTCODE_DOC_ID = "24368985919464652"
 
+# Минимальный интервал между запросами к Instagram — при массовом рефреше
+# (много ссылок разом) burst запросов без пауз ловит рейт-лимит/softban.
+MIN_REQUEST_INTERVAL = 1.5
+
+_throttle_lock = asyncio.Lock()
+_last_request_at = 0.0
+
+
+async def _throttle():
+
+    global _last_request_at
+
+    async with _throttle_lock:
+
+        now = asyncio.get_event_loop().time()
+        wait = _last_request_at + MIN_REQUEST_INTERVAL - now
+
+        if wait > 0:
+            await asyncio.sleep(wait)
+
+        _last_request_at = asyncio.get_event_loop().time()
+
 
 def _graphql_post(payload):
 
@@ -44,7 +66,16 @@ def _graphql_post(payload):
 
     response.raise_for_status()
 
-    return response.json()
+    try:
+        return response.json()
+    except ValueError:
+        # Инстаграм иногда отдает 200 с пустым/не-JSON телом — это рейт-лимит
+        # или временный softban аккаунта, а не проблема конкретной ссылки.
+        preview = response.text[:200].replace("\n", " ")
+        raise Exception(
+            f"Instagram вернул не-JSON ответ (похоже на рейт-лимит), "
+            f"тело: {preview!r}"
+        )
 
 
 def format_number(value):
@@ -197,6 +228,8 @@ async def get_instagram_stats(url):
     # Первый GraphQL
     #
 
+    await _throttle()
+
     reel = get_shortcode_info(shortcode)
 
     item = (
@@ -228,10 +261,13 @@ async def get_instagram_stats(url):
     # раза — это не значит, что рила там нет, поэтому пробуем еще раз
     # перед тем как сдаться.
 
+    await _throttle()
+
     media = find_media_in_profile(owner_id, shortcode)
 
     if not media:
         await asyncio.sleep(2)
+        await _throttle()
         media = find_media_in_profile(owner_id, shortcode)
 
     if not media:
