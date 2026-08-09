@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import random
 import re
 
 import requests
@@ -34,7 +35,13 @@ SHORTCODE_DOC_ID = "24368985919464652"
 
 # Минимальный интервал между запросами к Instagram — при массовом рефреше
 # (много ссылок разом) burst запросов без пауз ловит рейт-лимит/softban.
-MIN_REQUEST_INTERVAL = 1.5
+# Лучше пусть рефреш идет медленнее, но стабильно не триггерит антибот.
+MIN_REQUEST_INTERVAL = 3.0
+
+# Случайный доп. интервал сверху MIN_REQUEST_INTERVAL — сглаживает
+# паттерн запросов, чтобы интервалы не были одинаковыми (это тоже
+# один из признаков автоматизации).
+JITTER_RANGE = 1.5
 
 _throttle_lock = asyncio.Lock()
 _last_request_at = 0.0
@@ -47,7 +54,8 @@ async def _throttle():
     async with _throttle_lock:
 
         now = asyncio.get_event_loop().time()
-        wait = _last_request_at + MIN_REQUEST_INTERVAL - now
+        min_interval = MIN_REQUEST_INTERVAL + random.uniform(0, JITTER_RANGE)
+        wait = _last_request_at + min_interval - now
 
         if wait > 0:
             await asyncio.sleep(wait)
