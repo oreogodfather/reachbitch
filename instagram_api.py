@@ -238,7 +238,10 @@ async def get_instagram_stats(url):
 
     await _throttle()
 
-    reel = get_shortcode_info(shortcode)
+    # requests.post внутри синхронный и блокирует event loop бота целиком —
+    # уносим в отдельный поток, чтобы на время запроса бот мог отвечать
+    # на другие сообщения (и на health-check хостинга).
+    reel = await asyncio.to_thread(get_shortcode_info, shortcode)
 
     item = (
         reel["data"]
@@ -271,12 +274,12 @@ async def get_instagram_stats(url):
 
     await _throttle()
 
-    media = find_media_in_profile(owner_id, shortcode)
+    media = await asyncio.to_thread(find_media_in_profile, owner_id, shortcode)
 
     if not media:
         await asyncio.sleep(2)
         await _throttle()
-        media = find_media_in_profile(owner_id, shortcode)
+        media = await asyncio.to_thread(find_media_in_profile, owner_id, shortcode)
 
     if not media:
         raise Exception("Reel not found in profile")
