@@ -63,8 +63,13 @@ def get_tiktok_stats(url: str):
                 "Видео недоступно."
             )
 
+        # Неизвестная ошибка yt-dlp — не прячем текст, иначе в проде не
+        # понять, что реально сломалось (устаревшая версия yt-dlp,
+        # TikTok сменил формат страницы, капча и т.п.).
+        preview = error.strip().splitlines()[-1][:300] if error.strip() else "пустой вывод"
+
         raise Exception(
-            "Не удалось получить данные TikTok."
+            f"Не удалось получить данные TikTok: {preview}"
         )
 
     if not result.stdout.strip():
