@@ -1,3 +1,5 @@
+import time
+
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.tl.types import PeerChannel
@@ -16,6 +18,29 @@ client = TelegramClient(
     API_ID,
     API_HASH
 )
+
+# Telegram банит ResolveUsernameRequest (FloodWaitError) при частых повторных
+# резолвах одного и того же @username — например при регулярных обновлениях
+# статистики по одним и тем же ссылкам. Кэшируем entity по юзернейму/id на
+# время жизни процесса, чтобы не резолвить канал заново на каждый запрос.
+_entity_cache = {}
+ENTITY_CACHE_TTL = 3600  # entity каналов не меняются часто, час — с запасом
+
+
+async def _resolve_entity(channel):
+
+    cache_key = channel if isinstance(channel, str) else channel.channel_id
+
+    cached = _entity_cache.get(cache_key)
+
+    if cached and (time.time() - cached[1]) < ENTITY_CACHE_TTL:
+        return cached[0]
+
+    entity = await client.get_entity(channel)
+
+    _entity_cache[cache_key] = (entity, time.time())
+
+    return entity
 
 
 async def start_telegram_client():
@@ -67,7 +92,7 @@ async def get_telegram_stats(url: str):
     else:
         raise Exception("Неверная ссылка")
 
-    entity = await client.get_entity(channel)
+    entity = await _resolve_entity(channel)
 
     message = await client.get_messages(
         entity,
