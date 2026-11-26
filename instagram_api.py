@@ -1,294 +1,177 @@
 import asyncio
 import json
+import logging
 import os
 import random
 import re
+from urllib.parse import urlparse
 
 import requests
-from urllib.parse import quote
 
 
-GRAPHQL_URL = "https://www.instagram.com/graphql/query"
-
-
-INSTAGRAM_COOKIE = os.getenv("INSTAGRAM_COOKIE")
-INSTAGRAM_CSRFTOKEN = os.getenv("INSTAGRAM_CSRFTOKEN")
-
-if not INSTAGRAM_COOKIE or not INSTAGRAM_CSRFTOKEN:
-    raise Exception(
-        "Не заданы INSTAGRAM_COOKIE / INSTAGRAM_CSRFTOKEN в переменных окружения."
-    )
-
-
-HEADERS = {
-    "accept": "*/*",
-    "content-type": "application/x-www-form-urlencoded",
-    "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36",
-    "x-csrftoken": INSTAGRAM_CSRFTOKEN,
-    "x-ig-app-id": "936619743392459",
-    "Cookie": INSTAGRAM_COOKIE,
-}
-
-
-PROFILE_DOC_ID = "27234427476213202"
-SHORTCODE_DOC_ID = "24368985919464652"
-
-# Минимальный интервал между запросами к Instagram — при массовом рефреше
-# (много ссылок разом) burst запросов без пауз ловит рейт-лимит/softban.
-# Лучше пусть рефреш идет медленнее, но стабильно не триггерит антибот.
+MEDIA_INFO_URL = "https://i.instagram.com/api/v1/media/{media_id}/info/"
+SHORTCODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 MIN_REQUEST_INTERVAL = 3.0
-
-# Случайный доп. интервал сверху MIN_REQUEST_INTERVAL — сглаживает
-# паттерн запросов, чтобы интервалы не были одинаковыми (это тоже
-# один из признаков автоматизации).
 JITTER_RANGE = 1.5
 
+logger = logging.getLogger(__name__)
 _throttle_lock = asyncio.Lock()
 _last_request_at = 0.0
 
 
+class InstagramError(Exception):
+    """Safe to show in Telegram: contains no cookies or response body."""
+
+
 async def _throttle():
-
     global _last_request_at
-
     async with _throttle_lock:
-
-        now = asyncio.get_event_loop().time()
-        min_interval = MIN_REQUEST_INTERVAL + random.uniform(0, JITTER_RANGE)
-        wait = _last_request_at + min_interval - now
-
+        loop = asyncio.get_running_loop()
+        wait = _last_request_at + MIN_REQUEST_INTERVAL + random.uniform(0, JITTER_RANGE) - loop.time()
         if wait > 0:
             await asyncio.sleep(wait)
+        _last_request_at = loop.time()
 
-        _last_request_at = asyncio.get_event_loop().time()
 
-
-def _graphql_post(payload):
-
-    response = requests.post(
-        GRAPHQL_URL,
-        headers=HEADERS,
-        data=payload,
-        timeout=20
+def _safe_error_fields(data):
+    if not isinstance(data, dict):
+        return {}
+    safe = {}
+    if data.get("status") in ("ok", "fail"):
+        safe["status"] = data["status"]
+    for key in ("require_login", "spam", "checkpoint_required"):
+        if isinstance(data.get(key), bool):
+            safe[key] = data[key]
+    for key in ("error", "error_code", "error_subcode"):
+        if type(data.get(key)) is int:
+            safe[key] = data[key]
+    # Only known service messages; arbitrary text may contain private data.
+    messages = (
+        "Please wait a few minutes before you try again.",
+        "login_required", "challenge_required", "checkpoint_required",
+        "feedback_required", "CSRF token missing or incorrect",
     )
+    if data.get("message") in messages:
+        safe["message"] = data["message"]
+    elif data.get("message"):
+        safe["message_present"] = True
+    if data.get("challenge"):
+        safe["challenge_present"] = True
+    return safe
 
-    response.raise_for_status()
 
+def _read_response(response):
+    content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
+    if content_type not in ("application/json", "text/html", "text/plain", "application/x-javascript"):
+        content_type = "other" if content_type else "missing"
     try:
-        return response.json()
+        data = response.json()
     except ValueError:
-        # Инстаграм иногда отдает 200 с пустым/не-JSON телом — это рейт-лимит
-        # или временный softban аккаунта, а не проблема конкретной ссылки.
-        preview = response.text[:200].replace("\n", " ")
-        raise Exception(
-            f"Instagram вернул не-JSON ответ (похоже на рейт-лимит), "
-            f"тело: {preview!r}"
+        data = None
+
+    safe = _safe_error_fields(data)
+    if response.status_code != 200 or not isinstance(data, dict) or data.get("status") != "ok":
+        diagnostic = (
+            f"stage=media_info http_status={response.status_code} "
+            f"content_type={content_type} error={json.dumps(safe, ensure_ascii=False)}"
         )
-
-
-def format_number(value):
-
-    if value is None:
-        return "—"
-
-    if value >= 1_000_000:
-        return f"{value / 1_000_000:.1f}M"
-
-    if value >= 1_000:
-        return f"{value / 1_000:.1f}K"
-
-    return str(value)
+        logger.warning("instagram_request_failed %s", diagnostic)
+        raise InstagramError(
+            f"Instagram: не удалось получить статистику "
+            f"(этап media_info, HTTP {response.status_code}, {content_type})."
+        )
+    return data
 
 
 def extract_shortcode(url):
-
-    url = url.split("?")[0]
-
-    match = re.search(
-        r"instagram\.com/(?:[^/]+/)?(?:reels?|p)/([^/?]+)",
-        url
-    )
-
+    parsed = urlparse(url)
+    if parsed.hostname not in ("instagram.com", "www.instagram.com", "m.instagram.com"):
+        raise InstagramError("Некорректная ссылка Instagram.")
+    match = re.fullmatch(r"/(?:[^/]+/)?(?:reels?|p)/([A-Za-z0-9_-]+)/?", parsed.path)
     if not match:
-        raise Exception("Invalid instagram url")
-
+        raise InstagramError("Некорректная ссылка Instagram.")
     return match.group(1)
 
 
-def create_shortcode_payload(shortcode):
+def get_media_info(shortcode):
+    # Read at request time: missing Instagram settings must not stop other platforms.
+    cookie = os.getenv("INSTAGRAM_COOKIE")
+    csrf = os.getenv("INSTAGRAM_CSRFTOKEN")
+    if not cookie or not csrf:
+        raise InstagramError("Не заданы INSTAGRAM_COOKIE / INSTAGRAM_CSRFTOKEN в окружении Render.")
 
-    variables = json.dumps({
-        "shortcode": shortcode
-    })
+    media_id = 0
+    for char in shortcode:
+        media_id = media_id * 64 + SHORTCODE_ALPHABET.index(char)
 
-    encoded = quote(variables)
-
-    return (
-        "av=0"
-        "&__d=www"
-        "&__user=0"
-        "&__a=1"
-        "&__req=u"
-        "&dpr=1"
-        "&fb_api_caller_class=RelayModern"
-        "&fb_api_req_friendly_name=PolarisPostRootQuery"
-        "&server_timestamps=true"
-        f"&variables={encoded}"
-        f"&doc_id={SHORTCODE_DOC_ID}"
-    )
-
-
-def get_shortcode_info(shortcode):
-
-    payload = create_shortcode_payload(shortcode)
-
-    return _graphql_post(payload)
-
-
-def get_profile_reels(user_id, max_id=None):
-
-    data = {
-        "include_feed_video": True,
-        "page_size": 100,
-        "target_user_id": str(user_id)
+    headers = {
+        "accept": "*/*",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36",
+        "x-ig-app-id": "936619743392459",
+        "x-asbd-id": "359341",
+        "x-ig-www-claim": "0",
+        "origin": "https://www.instagram.com",
+        "x-csrftoken": csrf,
+        "cookie": cookie,
     }
-
-    if max_id:
-        data["max_id"] = max_id
-
-    payload = {
-        "fb_api_req_friendly_name":
-        "PolarisProfileReelsTabContentQuery",
-
-        "doc_id": PROFILE_DOC_ID,
-
-        "variables": json.dumps({"data": data})
-    }
-
-    return _graphql_post(payload)
-
-
-def find_media_by_shortcode(edges, shortcode):
-
-    for edge in edges:
-
-        media = edge["node"]["media"]
-
-        if media["code"] == shortcode:
-            return media
-
-    return None
-
-
-MAX_PROFILE_PAGES = 10
-
-
-def find_media_in_profile(owner_id, shortcode):
-    """
-    Инстаграм отдает клипы профиля постранично (курсором), реальный размер
-    страницы часто меньше запрошенного page_size — поэтому нужный рил может
-    быть не на первой странице. Идем по страницам, пока не найдем рил или
-    не кончится профиль.
-    """
-
-    cursor = None
-
-    for _ in range(MAX_PROFILE_PAGES):
-
-        profile = get_profile_reels(owner_id, max_id=cursor)
-
-        connection = (
-            profile["data"]
-            ["xdt_api__v1__clips__user__connection_v2"]
+    try:
+        response = requests.get(
+            MEDIA_INFO_URL.format(media_id=media_id),
+            headers=headers,
+            timeout=(10, 20),
+            allow_redirects=False,
         )
+    except requests.RequestException as exc:
+        logger.warning("instagram_request_failed stage=media_info network_error=%s", type(exc).__name__)
+        raise InstagramError("Instagram: сетевая ошибка на этапе media_info.") from None
 
-        media = find_media_by_shortcode(connection["edges"], shortcode)
+    data = _read_response(response)
+    items = data.get("items") or []
+    # Never use statistics from another reel, even if the server returns one.
+    for item in items:
+        if isinstance(item, dict) and item.get("code") == shortcode:
+            return item
+    raise InstagramError("Instagram: ответ media_info не содержит запрошенный рилс.")
 
-        if media:
-            return media
 
-        page_info = connection.get("page_info") or {}
-
-        if not page_info.get("has_next_page"):
-            break
-
-        cursor = page_info.get("end_cursor")
-
-        if not cursor:
-            break
-
+def _count(value):
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+        return int(value)
     return None
+
+
+def format_number(value):
+    if value is None:
+        return "—"
+    if value >= 1_000_000:
+        return f"{value / 1_000_000:.1f}M"
+    if value >= 1_000:
+        return f"{value / 1_000:.1f}K"
+    return str(value)
 
 
 def calculate_er(views, likes, comments):
-
-    if not views:
-        return 0
-
+    if not views or likes is None or comments is None:
+        return "—"
     return round((likes + comments) / views * 100, 2)
 
 
 async def get_instagram_stats(url):
-
     shortcode = extract_shortcode(url)
-
-    #
-    # Первый GraphQL
-    #
-
     await _throttle()
-
-    # requests.post внутри синхронный и блокирует event loop бота целиком —
-    # уносим в отдельный поток, чтобы на время запроса бот мог отвечать
-    # на другие сообщения (и на health-check хостинга).
-    reel = await asyncio.to_thread(get_shortcode_info, shortcode)
-
-    item = (
-        reel["data"]
-        ["xdt_api__v1__media__shortcode__web_info"]
-        ["items"][0]
-    )
-
-    owner = item["user"]
-
-    owner_id = owner["pk"]
-
-    username = owner["username"]
-
-    caption = ""
-
-    if item.get("caption"):
-        caption = item["caption"].get("text", "")
-
-    likes = item.get("like_count", 0)
-
-    comments = item.get("comment_count", 0)
-
-    #
-    # Второй GraphQL
-    #
-
-    # Инстаграм иногда отдает пустую/неполную страницу клипов с первого
-    # раза — это не значит, что рила там нет, поэтому пробуем еще раз
-    # перед тем как сдаться.
-
-    await _throttle()
-
-    media = await asyncio.to_thread(find_media_in_profile, owner_id, shortcode)
-
-    if not media:
-        await asyncio.sleep(2)
-        await _throttle()
-        media = await asyncio.to_thread(find_media_in_profile, owner_id, shortcode)
-
-    if not media:
-        raise Exception("Reel not found in profile")
-
-    views = media.get("play_count", 0)
-
+    item = await asyncio.to_thread(get_media_info, shortcode)
+    views = _count(item.get("play_count"))
+    if views is None:
+        raise InstagramError("Instagram: число просмотров не предоставлено (этап media_info).")
+    likes = _count(item.get("like_count"))
+    comments = _count(item.get("comment_count"))
+    owner = item.get("user") or {}
+    caption = (item.get("caption") or {}).get("text", "")
     return {
         "platform": "Instagram",
-        "channel": username,
+        "channel": owner.get("username") or "Instagram",
         "title": caption[:120] if caption else "Instagram Reel",
         "views": views,
         "reactions": format_number(likes),
@@ -296,14 +179,9 @@ async def get_instagram_stats(url):
         "shares": "—",
         "er": calculate_er(views, likes, comments),
         "url": url,
-
-        #
-        # пригодится потом
-        #
-
         "views_raw": views,
         "likes_raw": likes,
         "comments_raw": comments,
-        "owner_id": owner_id,
+        "owner_id": owner.get("pk"),
         "shortcode": shortcode,
     }
