@@ -1,4 +1,4 @@
-"""Offline regression checks. No polling, browser cookies, Redis or live requests."""
+"""Offline regression tests; never start polling or make live HTTP requests."""
 import ast
 import asyncio
 from contextlib import redirect_stderr, redirect_stdout
@@ -12,124 +12,195 @@ import re
 from types import SimpleNamespace
 import traceback
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
-import requests
+from requests.cookies import RequestsCookieJar
+from curl_cffi.requests.exceptions import RequestException
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 import instagram_api as ig
 
-
-URL = "https://www.instagram.com/reel/DeKGnBvqrev/?stkn=test"
-ITEM = {
-    "code": "DeKGnBvqrev", "play_count": 107526, "like_count": 2342,
-    "comment_count": 66, "user": {"pk": 123, "username": "example"},
-    "caption": {"text": "Example reel"},
-}
-
-
-def response(status=200, data=None, body=None, content_type="application/json"):
-    result = requests.Response()
-    result.status_code = status
-    result.headers["content-type"] = content_type
-    result._content = (body if body is not None else json.dumps(data)).encode()
-    return result
+URL = 'https://www.instagram.com/reel/DeKGnBvqrev/?stkn=test'
+ITEM = {'code': 'DeKGnBvqrev', 'play_count': 999999, 'like_count': 2342,
+        'comment_count': 66, 'user': {'pk': '123', 'username': 'example'},
+        'caption': {'text': 'Example reel'}}
+PROFILE_ITEM = {**ITEM, 'play_count': 107526}
+BOOTSTRAP = '<script>["DTSGInitialData",[],{"token":"test-dtsg"}],["LSD",[],{"token":"test-lsd"}]</script>'
 
 
-def bot_functions():
-    # bot.py starts polling on import. Load only its unchanged function definitions.
-    path = Path(__file__).with_name("bot.py")
-    tree = ast.parse(path.read_text())
-    tree.body = [ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)] + [
-        node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    ]
-    namespace = {
-        "asyncio": asyncio, "re": re, "html": html, "traceback": traceback,
-        "datetime": datetime, "ZoneInfo": ZoneInfo, "urlparse": urlparse,
-        "InlineKeyboardButton": InlineKeyboardButton, "InlineKeyboardMarkup": InlineKeyboardMarkup,
-        "RAW_FIELDS": {"views": ("views_raw", "views"), "reactions": ("likes_raw", None),
-                       "comments": ("comments_raw", None), "shares": ("shares_raw", None)},
-        "get_instagram_stats": ig.get_instagram_stats,
-    }
-    exec(compile(ast.fix_missing_locations(tree), str(path), "exec"), namespace)
-    return namespace
+def response(status=200, data=None, body=None, content_type='text/javascript'):
+    return SimpleNamespace(status_code=status, text=body if body is not None else json.dumps(data),
+                           headers={'content-type': content_type})
+
+
+def profile_data(items, cursor=None):
+    return {'fetch__XDTUserDict': {'clips_connection': {
+        'edges': [{'node': {'media': item}} for item in items],
+        'page_info': {'has_next_page': cursor is not None, 'end_cursor': cursor},
+    }}}
 
 
 class InstagramChecks(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.env = patch.dict(os.environ, {"INSTAGRAM_COOKIE": "sessionid=test-only", "INSTAGRAM_CSRFTOKEN": "test-only"})
+        ig._client = None
+        ig._last_request_at = 0
+        self.item = dict(ITEM)
+        self.profile_item = dict(PROFILE_ITEM)
+        self.pages = []
+        self.env = patch.dict(os.environ, {'INSTAGRAM_COOKIE': 'sessionid=test-session; csrftoken=test-csrf; ds_user_id=456',
+                                          'INSTAGRAM_CSRFTOKEN': 'stale-ignored'})
         self.env.start()
         self.addCleanup(self.env.stop)
-        self.http = patch.object(ig.requests, "get", return_value=response(data={"status": "ok", "items": [ITEM]}))
-        self.get = self.http.start()
-        self.addCleanup(self.http.stop)
-        self.throttle = patch.object(ig, "_throttle", new_callable=AsyncMock)
-        self.throttle.start()
-        self.addCleanup(self.throttle.stop)
+        for key in ('MIN_REQUEST_INTERVAL', 'JITTER_RANGE'):
+            p = patch.object(ig, key, 0)
+            p.start()
+            self.addCleanup(p.stop)
+        self.http = Mock(side_effect=self.reply)
+        self.session = SimpleNamespace(cookies=RequestsCookieJar(), headers={}, request=self.http, close=Mock())
+        self.factory_patch = patch.object(ig.requests, 'Session', return_value=self.session)
+        self.factory = self.factory_patch.start()
+        self.addCleanup(self.factory_patch.stop)
+        self.addCleanup(lambda: setattr(ig, '_client', None))
 
-    async def test_exact_reel_full_counts_and_one_request(self):
+    def reply(self, method, url, **kwargs):
+        if method == 'GET':
+            return response(body=BOOTSTRAP, content_type='text/html')
+        operation = kwargs['data']['fb_api_req_friendly_name']
+        if operation == 'PolarisPostRootQuery':
+            data = {'xdt_api__v1__media__shortcode__web_info': {'items': [self.item]}}
+        else:
+            data = self.pages.pop(0) if self.pages else profile_data([self.profile_item])
+        return response(data={'data': data})
+
+    async def test_counts_come_from_exact_feed_reel_and_bootstrap_is_reused(self):
         stats = await ig.get_instagram_stats(URL)
-        self.assertEqual((stats["views"], stats["views_raw"], stats["reactions"], stats["comments"]),
-                         (107526, 107526, "2.3K", "66"))
-        self.assertEqual(stats["er"], 2.24)
-        self.get.assert_called_once()
-        self.assertEqual(self.get.call_args.args[0], "https://i.instagram.com/api/v1/media/4002040289084225455/info/")
-        self.assertFalse(self.get.call_args.kwargs["allow_redirects"])
+        self.assertEqual((stats['views'], stats['views_raw'], stats['reactions'], stats['comments']),
+                         (107526, 107526, '2.3K', '66'))
+        self.assertEqual(stats['er'], 2.24)
+        self.assertEqual(self.http.call_count, 3)
+        for call in self.http.call_args_list:
+            self.assertFalse(call.kwargs['allow_redirects'])
+            if call.args[0] == 'POST':
+                self.assertEqual(call.args[1], 'https://www.instagram.com/api/graphql')
+                self.assertEqual(call.kwargs['headers']['x-csrftoken'], 'test-csrf')
+        params = json.loads(self.http.call_args.kwargs['data']['variables'])
+        self.assertEqual(params['user_id'], '123')
+        self.assertEqual(params['data']['target_user_id'], '123')
+        await ig.get_instagram_stats(URL.replace('/reel/', '/reels/'))
+        self.assertEqual(self.http.call_count, 5)
+        self.factory.assert_called_once()
 
-    async def test_denials_and_html_are_safe_and_not_retried(self):
-        for status, content_type, body in (
-            (401, "application/json", json.dumps({"status": "fail", "require_login": True, "message": "private-secret"})),
-            (403, "application/json", json.dumps({"status": "fail", "message": "challenge_required"})),
-            (429, "text/html", "private-secret"),
-            (302, "text/html", "private-secret"),
-            (200, "text/html", "private-secret"),
-            (200, "application/json", json.dumps({"status": "fail", "error": 1357054})),
-        ):
-            with self.subTest(status=status, content_type=content_type):
-                self.get.reset_mock()
-                self.get.return_value = response(status=status, body=body, content_type=content_type)
-                with self.assertLogs(ig.logger, level="WARNING") as logs:
-                    with self.assertRaises(ig.InstagramError) as error:
-                        await ig.get_instagram_stats(URL)
-                output = str(error.exception) + " ".join(logs.output)
-                self.assertIn("stage=media_info", output)
-                self.assertIn(f"http_status={status}", output)
-                self.assertNotIn("private-secret", output)
-                self.assertNotIn("test-only", output)
-                self.get.assert_called_once()
+    async def test_pagination_matches_second_page_and_sends_cursor(self):
+        self.pages = [profile_data([{**PROFILE_ITEM, 'code': 'another'}], 'next-page'),
+                      profile_data([PROFILE_ITEM])]
+        result = await ig.get_instagram_stats(URL)
+        self.assertEqual(result['views_raw'], 107526)
+        self.assertEqual(self.http.call_count, 4)
+        params = json.loads(self.http.call_args.kwargs['data']['variables'])
+        self.assertEqual(params['after'], 'next-page')
+        self.assertEqual(params['first'], ig.PROFILE_PAGE_SIZE)
+        self.assertIsNone(params['before'])
+        self.assertIsNone(params['last'])
+        self.assertNotIn('max_id', params['data'])
 
-    async def test_missing_views_are_not_zero_and_wrong_reel_is_rejected(self):
-        for item in ({**ITEM, "play_count": None}, {**ITEM, "play_count": "520.7K"}, {**ITEM, "code": "another"}):
-            with self.subTest(item=item):
-                self.get.return_value = response(data={"status": "ok", "items": [item]})
-                with self.assertRaises(ig.InstagramError):
+    async def test_repeated_cursor_does_not_loop_or_return_another_reel(self):
+        self.pages = [profile_data([{**PROFILE_ITEM, 'code': 'another'}], 'same')] * 2
+        with self.assertRaisesRegex(ig.InstagramError, 'не найден'):
+            await ig.get_instagram_stats(URL)
+        self.assertEqual(self.http.call_count, 4)
+
+    async def test_missing_counts_are_unknown_but_zero_is_valid(self):
+        for value in (None, '520.7K', True, -1):
+            with self.subTest(value=value):
+                self.profile_item = {**PROFILE_ITEM, 'play_count': value}
+                with self.assertRaisesRegex(ig.InstagramError, 'просмотров'):
                     await ig.get_instagram_stats(URL)
-
-    async def test_zero_is_valid_and_missing_likes_remain_unknown(self):
-        self.get.return_value = response(data={"status": "ok", "items": [{**ITEM, "play_count": "0", "like_count": None}]})
+        self.profile_item = {**PROFILE_ITEM, 'play_count': '0'}
+        self.item['like_count'] = None
         stats = await ig.get_instagram_stats(URL)
-        self.assertEqual(stats["views_raw"], 0)
-        self.assertEqual(stats["reactions"], "—")
-        self.assertIsNone(stats["likes_raw"])
-        self.assertEqual(stats["er"], "—")
+        self.assertEqual(stats['views_raw'], 0)
+        self.assertIsNone(stats['likes_raw'])
+        self.assertEqual(stats['reactions'], '—')
+        self.assertEqual(stats['er'], '—')
 
-    async def test_network_error_does_not_reveal_exception_content(self):
-        self.get.side_effect = requests.ConnectionError("private-secret")
-        with self.assertLogs(ig.logger, level="WARNING"):
+    async def test_wrong_shortcode_is_rejected_before_profile_request(self):
+        self.item['code'] = 'another'
+        with self.assertRaisesRegex(ig.InstagramError, 'shortcode'):
+            await ig.get_instagram_stats(URL)
+        self.assertEqual(self.http.call_count, 2)
+
+    async def test_null_profile_is_not_success(self):
+        self.pages = [{'fetch__XDTUserDict': {'clips_connection': None}}]
+        with self.assertRaisesRegex(ig.InstagramError, 'лента автора'):
+            await ig.get_instagram_stats(URL)
+
+    async def test_cookie_replacement_discards_previous_session(self):
+        await ig.get_instagram_stats(URL)
+        with patch.dict(os.environ, {'INSTAGRAM_COOKIE': 'sessionid=new-session; csrftoken=new-csrf; ds_user_id=456'}):
+            await ig.get_instagram_stats(URL)
+        self.assertEqual(self.factory.call_count, 2)
+        self.session.close.assert_called_once()
+        self.assertEqual(self.http.call_args.kwargs['headers']['x-csrftoken'], 'new-csrf')
+
+    async def test_missing_cookie_never_starts_http(self):
+        with patch.dict(os.environ, {'INSTAGRAM_COOKIE': ''}):
+            with self.assertRaisesRegex(ig.InstagramError, 'INSTAGRAM_COOKIE'):
+                await ig.get_instagram_stats(URL)
+        self.http.assert_not_called()
+
+    async def test_network_error_does_not_reveal_exception_or_retry(self):
+        self.http.side_effect = RequestException('private-secret')
+        with self.assertLogs(ig.logger, level='WARNING'):
             try:
                 await ig.get_instagram_stats(URL)
             except ig.InstagramError as error:
-                self.assertNotIn("private-secret", "".join(traceback.format_exception(error)))
+                self.assertNotIn('private-secret', ''.join(traceback.format_exception(error)))
             else:
-                self.fail("Expected a safe InstagramError")
+                self.fail('Expected InstagramError')
+        self.http.assert_called_once()
 
-    async def test_missing_configuration_does_not_make_request(self):
-        with patch.dict(os.environ, {"INSTAGRAM_COOKIE": "", "INSTAGRAM_CSRFTOKEN": ""}):
-            with self.assertRaisesRegex(ig.InstagramError, "INSTAGRAM_COOKIE"):
-                await ig.get_instagram_stats(URL)
-        self.get.assert_not_called()
+    def test_graphql_failure_and_html_are_safely_reported_even_with_http_200(self):
+        for code, body, content_type in (
+            (200, json.dumps({'data': None, 'errors': [{'message': 'private-secret'}]}), 'text/javascript'),
+            (200, 'for (;;);' + json.dumps({'error': 1357054, 'errorDescription': 'private-secret'}), 'application/x-javascript'),
+            (200, json.dumps({'status': 'fail', 'message': 'private-secret'}), 'application/json'),
+            (401, 'private-secret', 'text/html'), (429, 'private-secret', 'text/plain'),
+            (200, 'private-secret', 'text/html'),
+        ):
+            with self.subTest(code=code, content_type=content_type):
+                with self.assertLogs(ig.logger, level='WARNING') as logs:
+                    with self.assertRaises(ig.InstagramError) as error:
+                        ig._read_response(response(code, body=body, content_type=content_type), 'profile')
+                output = str(error.exception) + ' '.join(logs.output)
+                self.assertIn('stage=profile', output)
+                self.assertNotIn('private-secret', output)
+
+    def test_xssi_json_and_legacy_feed_shape_remain_supported(self):
+        data = ig._read_response(response(body='for (;;);' + json.dumps({'data': {'ok': True}})), 'shortcode')
+        self.assertEqual(data, {'ok': True})
+        conn = {'edges': []}
+        self.assertIs(ig._profile_connection({'xdt_api__v1__clips__user__connection_v2': conn}), conn)
+
+    def test_redirect_destination_is_classified_without_secrets(self):
+        for location, target in (
+            ('https://www.instagram.com/accounts/login/?next=private-secret#private-secret', 'instagram_login'),
+            ('/challenge/private-secret/?token=private-secret', 'instagram_challenge'),
+            ('https://i.instagram.com/checkpoint/private-secret/', 'instagram_checkpoint'),
+            ('https://www.instagram.com/?token=private-secret', 'instagram_home'),
+            ('https://other.example/accounts/login/?token=private-secret', 'external'),
+            ('/private-secret', 'other'), ('https://[invalid', 'invalid'),
+        ):
+            r = response(302, body='private-secret', content_type='text/html')
+            r.headers['location'] = location
+            with self.assertLogs(ig.logger, level='WARNING') as logs:
+                with self.assertRaises(ig.InstagramError) as error:
+                    ig._read_response(r, 'shortcode')
+            output = str(error.exception) + ' '.join(logs.output)
+            self.assertIn(f'redirect={target}', output)
+            self.assertNotIn('private-secret', output)
+
 
     async def test_mixed_batch_copy_order_totals_and_cpv(self):
         bot = bot_functions()
@@ -145,7 +216,7 @@ class InstagramChecks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(total, 1008056)
         self.assertIn("<pre>379800\n107526\n520700\n30</pre>", text)
         self.assertIn("<b>CPV:</b> 0.01 ₽", text)
-        self.get.return_value = response(data={"status": "ok", "items": [{**ITEM, "play_count": None}]})
+        self.profile_item = {**PROFILE_ITEM, "play_count": None}
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             text, total, _ = await bot["build_message"](urls)
         self.assertEqual(total, 900530)
@@ -177,6 +248,23 @@ class InstagramChecks(unittest.IsolatedAsyncioTestCase):
         bot["build_message"].assert_awaited_once_with([URL], {}, has_title=False, budget=10000, cbudgets=None)
         self.assertEqual(query.edit_message_text.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data, "refresh")
 
+def bot_functions():
+    # bot.py starts polling on import. Load only its unchanged function definitions.
+    path = Path(__file__).with_name("bot.py")
+    tree = ast.parse(path.read_text())
+    tree.body = [ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)] + [
+        node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    namespace = {
+        "asyncio": asyncio, "re": re, "html": html, "traceback": traceback,
+        "datetime": datetime, "ZoneInfo": ZoneInfo, "urlparse": urlparse,
+        "InlineKeyboardButton": InlineKeyboardButton, "InlineKeyboardMarkup": InlineKeyboardMarkup,
+        "RAW_FIELDS": {"views": ("views_raw", "views"), "reactions": ("likes_raw", None),
+                       "comments": ("comments_raw", None), "shares": ("shares_raw", None)},
+        "get_instagram_stats": ig.get_instagram_stats,
+    }
+    exec(compile(ast.fix_missing_locations(tree), str(path), "exec"), namespace)
+    return namespace
 
 if __name__ == "__main__":
     unittest.main()
