@@ -1029,14 +1029,12 @@ def format_stats(stats: dict):
     if stats["platform"] == "MAX":
         link = html.escape(stats['url'], quote=True)
         channel = html.escape(stats['channel'])
-        source = html.escape(stats['source_url'], quote=True)
         er = f"{stats['er']:.2f}%" if stats["er"] is not None else "—"
         return (
             f"🟢 <a href='{link}'><b>{channel}</b></a> · MAX\n\n"
             f"👀 <code>{stats['views']}</code>{views_d}\n"
             f"❤️ <b>{stats['reactions']}{reactions_d}</b>\n"
-            f"📈 <b>{er}</b>\n"
-            f"<i>Данные <a href='{source}'>MegaStat</a></i>"
+            f"📈 <b>{er}</b>"
         )
 
     if stats["platform"] == "Telegram":
