@@ -1029,9 +1029,16 @@ def format_stats(stats: dict):
     if stats["platform"] == "MAX":
         link = html.escape(stats['url'], quote=True)
         channel = html.escape(stats['channel'])
+        source = html.escape(stats['source_url'], quote=True)
+        label = "MAX · время замера неизвестно"
+        if stats.get("observed_at"):
+            moscow = ZoneInfo("Europe/Moscow")
+            measured = datetime.fromisoformat(stats["observed_at"]).astimezone(moscow)
+            date_fmt = "%d.%m" if measured.year == datetime.now(moscow).year else "%d.%m.%Y"
+            label = measured.strftime(f"MAX на {date_fmt}, %H:%M МСК")
         er = f"{stats['er']:.2f}%" if stats["er"] is not None else "—"
         return (
-            f"🟢 <a href='{link}'><b>{channel}</b></a> · MAX\n\n"
+            f"🟢 <a href='{link}'><b>{channel}</b></a> · <a href='{source}'>{label}</a>\n\n"
             f"👀 <code>{stats['views']}</code>{views_d}\n"
             f"❤️ <b>{stats['reactions']}{reactions_d}</b>\n"
             f"📈 <b>{er}</b>"
