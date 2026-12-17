@@ -39,6 +39,8 @@ from instagram_api import (
     get_instagram_stats,
 )
 
+from max_api import MaxError, get_max_stats
+
 from tiktok_api import (
     get_tiktok_stats,
 )
@@ -172,7 +174,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await reply_and_log(
         update,
         "👋 Привет!\n\n"
-        "Пришли одну или несколько ссылок на Telegram или YouTube."
+        "Пришли одну или несколько ссылок на Telegram, MAX, YouTube, Instagram или TikTok."
     )
 
 
@@ -427,6 +429,7 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     platform_labels = {
         "telegram": ("🔵", "Telegram"),
+        "max": ("🟢", "MAX"),
         "youtube": ("🔴", "YouTube"),
         "instagram": ("🟣", "Instagram"),
         "tiktok": ("⚫", "TikTok"),
@@ -490,7 +493,7 @@ async def cmd_reset_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "stats:unique_urls",
     ]
 
-    for platform in ("telegram", "youtube", "instagram", "tiktok"):
+    for platform in ("telegram", "max", "youtube", "instagram", "tiktok"):
         keys.append(f"stats:checks:{platform}")
         keys.append(f"stats:unique_urls:{platform}")
 
@@ -621,6 +624,8 @@ async def cmd_clean(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def extract_urls(text: str):
+    # Some clients paste consecutive MAX placements with no intervening space.
+    text = re.sub(r"(https?://(?:www[.]|web[.])?max[.]ru/[A-Za-z0-9_.-]+/[A-Za-z0-9_-]{11}/?)(?=https?://(?:www[.]|web[.])?max[.]ru/)", r"\1 ", text)
     return re.findall(r"https?://[^\s]+", text)
 
 
@@ -932,6 +937,9 @@ def detect_platform(url: str):
 
     host = urlparse(url).netloc.lower()
 
+    if host in ("max.ru", "www.max.ru", "web.max.ru"):
+        return "max"
+
     if host in ("t.me", "telegram.me", "telegram.dog"):
         return "telegram"
 
@@ -1018,6 +1026,19 @@ def format_stats(stats: dict):
     comments_d  = fmt_delta(stats.get("comments_delta"))
     shares_d    = fmt_delta(stats.get("shares_delta"))
 
+    if stats["platform"] == "MAX":
+        link = html.escape(stats['url'], quote=True)
+        channel = html.escape(stats['channel'])
+        source = html.escape(stats['source_url'], quote=True)
+        er = f"{stats['er']:.2f}%" if stats["er"] is not None else "—"
+        return (
+            f"🟢 <a href='{link}'><b>{channel}</b></a> · MAX\n\n"
+            f"👀 <code>{stats['views']}</code>{views_d}\n"
+            f"❤️ <b>{stats['reactions']}{reactions_d}</b>\n"
+            f"📈 <b>{er}</b>\n"
+            f"<i>Данные <a href='{source}'>MegaStat</a></i>"
+        )
+
     if stats["platform"] == "Telegram":
 
         return (
@@ -1080,6 +1101,8 @@ async def build_message(urls, previous_snapshots=None, has_title=False, budget=N
     views_for_copy = []
     new_snapshots = {}
     cbudget_total = 0
+    has_max = False
+    max_batch = {}
 
     for idx, url in enumerate(urls):
 
@@ -1097,6 +1120,12 @@ async def build_message(urls, previous_snapshots=None, has_title=False, budget=N
 
             if platform == "telegram":
                 stats = await get_telegram_stats(url)
+
+            elif platform == "max":
+                has_max = True
+                if url not in max_batch:
+                    max_batch[url] = await get_max_stats(url)
+                stats = max_batch[url].copy()
 
             elif platform == "youtube":
                 stats = await get_youtube_stats(url)
@@ -1141,6 +1170,15 @@ async def build_message(urls, previous_snapshots=None, has_title=False, budget=N
 
         except Exception as e:
 
+            if platform == "max":
+                if url in previous_snapshots:
+                    new_snapshots[url] = previous_snapshots[url]
+                label = html.escape(url.split("?")[0].split("#")[0][:160])
+                detail = str(e) if isinstance(e, MaxError) else "MAX: не удалось проверить публикацию."
+                results.append(f"❌ {html.escape(detail)}\n{label}")
+                views_for_copy.append("N/A")
+                continue
+
             print("\n" + "=" * 80)
             print(f"Ошибка при обработке ссылки:\n{url}\n")
             traceback.print_exc()
@@ -1158,14 +1196,22 @@ async def build_message(urls, previous_snapshots=None, has_title=False, budget=N
     if cbudgets and cbudget_total:
         budget = cbudget_total
 
+    missing = has_max and "N/A" in views_for_copy
+    total_label = "Просмотры" if has_max else "Общий охват"
+    total_value = str(total_views)
+    if missing:
+        done = len(views_for_copy) - views_for_copy.count("N/A")
+        total_label = f"Просмотры по {done} из {len(views_for_copy)} публикаций"
+        if not done:
+            total_value = "—"
     message = "\n\n━━━━━━━━━━━━━━\n\n".join(results)
 
     if len(results) > 1:
 
         message += (
             "\n\n━━━━━━━━━━━━━━\n\n"
-            f"📊 <b>Общий охват</b>\n\n"
-            f"👀 <code>{total_views}</code>{fmt_delta(total_views_delta)}\n\n"
+            f"📊 <b>{total_label}</b>\n\n"
+            f"👀 <code>{total_value}</code>{fmt_delta(total_views_delta)}\n\n"
 
             "📋 <b>Охваты для таблицы</b>\n\n"
             "<pre>"
@@ -1173,7 +1219,9 @@ async def build_message(urls, previous_snapshots=None, has_title=False, budget=N
             + "</pre>"
         )
 
-    if budget:
+    if budget and has_max and (missing or total_views == 0):
+        message += "\n\n📈 Общий CPV недоступен. Для расчёта нужны просмотры всех публикаций."
+    elif budget:
 
         cpv = budget / total_views if total_views else 0
 
