@@ -144,6 +144,74 @@ class InstagramChecks(unittest.IsolatedAsyncioTestCase):
         self.session.close.assert_called_once()
         self.assertEqual(self.http.call_args.kwargs['headers']['x-csrftoken'], 'new-csrf')
 
+    async def test_refresh_keeps_rotated_cookies_and_replaces_page_tokens(self):
+        await ig.get_instagram_stats(URL)
+        ig._client.tokens_at -= ig.TOKEN_REFRESH_INTERVAL + 1
+        self.session.cookies.set('csrftoken', 'rotated', domain='.instagram.com', path='/')
+        self.session.cookies.set('sessionid', 'rotated-session', domain='.instagram.com', path='/')
+        self.http.side_effect = [
+            response(body=BOOTSTRAP.replace('test-dtsg', 'refreshed')),
+            response(data={'data': {'xdt_api__v1__media__shortcode__web_info': {'items': [self.item]}}}),
+            response(data={'data': profile_data([self.profile_item])}),
+        ]
+        result = await ig.get_instagram_stats(URL)
+        self.assertEqual(result['views_raw'], 107526)
+        self.factory.assert_called_once()
+        self.session.close.assert_not_called()
+        self.assertEqual(self.session.cookies.get_dict()['sessionid'], 'rotated-session')
+        self.assertEqual(self.http.call_args.kwargs['headers']['x-csrftoken'], 'rotated')
+        self.assertEqual(self.http.call_args.kwargs['data']['fb_dtsg'], 'refreshed')
+
+    async def test_home_redirect_uses_fixed_url_then_original_shortcode_and_profile(self):
+        def replies(method, url, **kwargs):
+            if self.http.call_count == 1:
+                r = response(302, content_type='text/html')
+                r.headers['location'] = 'https://www.instagram.com/?next=private-secret'
+                return r
+            return self.reply(method, url, **kwargs)
+        self.http.side_effect = replies
+        stats = await ig.get_instagram_stats(URL)
+        self.assertEqual(stats['views_raw'], 107526)
+        self.assertEqual([x.args[0] for x in self.http.call_args_list], ['GET', 'GET', 'POST', 'POST'])
+        self.assertEqual(self.http.call_args_list[1].args[1], 'https://www.instagram.com/')
+        self.assertNotIn('private-secret', str(self.http.call_args_list))
+        self.assertTrue(all(not c.kwargs['allow_redirects'] for c in self.http.call_args_list))
+        self.assertEqual(json.loads(self.http.call_args_list[2].kwargs['data']['variables']),
+                         {'shortcode': ITEM['code']})
+
+    async def test_bootstrap_does_not_follow_login_challenge_external_or_loop(self):
+        for location, count in (('/accounts/login/', 1), ('/challenge/', 1), ('/checkpoint/', 1),
+                                ('https://other.example/', 1), ('/', 2)):
+            with self.subTest(location=location):
+                r = response(302, content_type='text/html')
+                r.headers['location'] = location
+                self.http.reset_mock()
+                self.http.side_effect = [r, r]
+                with self.assertLogs(ig.logger, level='WARNING'), self.assertRaises(ig.InstagramError):
+                    await ig.get_instagram_stats(URL)
+                self.assertEqual(self.http.call_count, count)
+                self.assertIsNone(ig._client)
+
+    async def test_session_cleared_on_redirect_is_not_replayed(self):
+        def revoked(*args, **kwargs):
+            self.session.cookies.clear()
+            r = response(302, content_type='text/html')
+            r.headers['location'] = '/'
+            return r
+        self.http.side_effect = revoked
+        with self.assertLogs(ig.logger, level='WARNING'), self.assertRaises(ig.InstagramError):
+            await ig.get_instagram_stats(URL)
+        self.http.assert_called_once()
+
+    async def test_home_without_tokens_never_queries_graphql(self):
+        r = response(302, content_type='text/html')
+        r.headers['location'] = '/'
+        self.http.side_effect = [r, response(body='<html>login</html>')]
+        with self.assertRaisesRegex(ig.InstagramError, 'INSTAGRAM_COOKIE'):
+            await ig.get_instagram_stats(URL)
+        self.assertEqual(self.http.call_count, 2)
+        self.assertIsNone(ig._client)
+
     async def test_missing_cookie_never_starts_http(self):
         with patch.dict(os.environ, {'INSTAGRAM_COOKIE': ''}):
             with self.assertRaisesRegex(ig.InstagramError, 'INSTAGRAM_COOKIE'):

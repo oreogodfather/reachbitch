@@ -22,7 +22,7 @@ PROFILE_PAGE_SIZE = 12
 MAX_PROFILE_PAGES = 10
 MIN_REQUEST_INTERVAL = 3.0
 JITTER_RANGE = 1.5
-SESSION_MAX_AGE = 20 * 60
+TOKEN_REFRESH_INTERVAL = 20 * 60
 
 logger = logging.getLogger(__name__)
 _fetch_lock = threading.Lock()
@@ -165,22 +165,39 @@ class _InstagramClient:
             'referer': BASE_URL + '/reels/' + shortcode + '/',
         })
         try:
-            response = self._request('GET', BASE_URL + '/reels/' + shortcode + '/', 'session')
-            if response.status_code != 200:
-                _fail(response, 'session')
-            tokens = {}
-            for name in ('DTSGInitialData', 'LSD'):
-                match = re.search(r'"' + name + r'",\[\],\{"token":"([^"\n]+)"', response.text)
-                if match:
-                    tokens[name] = json.loads('"' + match.group(1) + '"')
-            if not all(tokens.get(name) for name in ('DTSGInitialData', 'LSD')):
-                raise InstagramError('Instagram: сессия не готова. Проверь вход и обнови INSTAGRAM_COOKIE.')
-            self.dtsg = tokens['DTSGInitialData']
-            self.lsd = tokens['LSD']
-            self.created_at = time.monotonic()
+            self.refresh_tokens(shortcode)
         except Exception:
             self.session.close()
             raise
+
+    def refresh_tokens(self, shortcode):
+        # Refresh the page tokens in the existing jar, including server-side cookie rotations.
+        reel_url = BASE_URL + '/reels/' + shortcode + '/'
+        self.session.headers['referer'] = reel_url
+        response = self._request('GET', reel_url, 'session')
+        if (response.status_code == 302
+                and _safe_redirect_target(response.headers.get('location')) == 'instagram_home'
+                and self.session.cookies.get_dict().get('sessionid')):
+            # One GET to a fixed origin. Never forward a Location query or follow further redirects.
+            response = self._request('GET', BASE_URL + '/', 'session')
+        if response.status_code != 200:
+            _fail(response, 'session')
+        jar = self.session.cookies.get_dict()
+        if not jar.get('sessionid') or not jar.get('csrftoken') or jar.get('ds_user_id') != self.viewer_id:
+            raise InstagramError('Instagram: вход не подтверждён. Проверь аккаунт и обнови INSTAGRAM_COOKIE.')
+        tokens = {}
+        for name in ('DTSGInitialData', 'LSD'):
+            match = re.search(r'"' + name + r'",\[\],\{"token":"([^"\n]+)"', response.text)
+            if match:
+                try:
+                    tokens[name] = json.loads('"' + match.group(1) + '"')
+                except ValueError:
+                    pass
+        if not all(tokens.get(name) for name in ('DTSGInitialData', 'LSD')):
+            raise InstagramError('Instagram: сессия не готова. Проверь вход и обнови INSTAGRAM_COOKIE.')
+        self.dtsg = tokens['DTSGInitialData']
+        self.lsd = tokens['LSD']
+        self.tokens_at = time.monotonic()
 
     def _request(self, method, url, stage, **kwargs):
         # All calls, including pagination, run under _fetch_lock and share this limit.
@@ -253,13 +270,14 @@ def _fetch_reel(shortcode):
     global _client
     with _fetch_lock:
         raw_cookie = os.getenv('INSTAGRAM_COOKIE', '').strip()
-        if (_client is not None and (raw_cookie != _client.raw_cookie
-                or time.monotonic() - _client.created_at > SESSION_MAX_AGE)):
+        if _client is not None and raw_cookie != _client.raw_cookie:
             _client.session.close()
             _client = None
         try:
             if _client is None:
                 _client = _InstagramClient(raw_cookie, shortcode)
+            elif time.monotonic() - _client.tokens_at >= TOKEN_REFRESH_INTERVAL:
+                _client.refresh_tokens(shortcode)
             data = _client.query('shortcode', SHORTCODE_DOC_ID, 'PolarisPostRootQuery', {'shortcode': shortcode})
             info = data.get('xdt_api__v1__media__shortcode__web_info') or {}
             items = info.get('items') if isinstance(info, dict) else None
