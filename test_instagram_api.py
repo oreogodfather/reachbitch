@@ -199,7 +199,7 @@ class InstagramChecks(unittest.IsolatedAsyncioTestCase):
             r.headers['location'] = '/'
             return r
         self.http.side_effect = revoked
-        with self.assertLogs(ig.logger, level='WARNING'), self.assertRaises(ig.InstagramError):
+        with self.assertLogs(ig.logger, level='WARNING'), self.assertRaisesRegex(ig.InstagramError, 'Обнови cookies'):
             await ig.get_instagram_stats(URL)
         self.http.assert_called_once()
 
@@ -207,10 +207,59 @@ class InstagramChecks(unittest.IsolatedAsyncioTestCase):
         r = response(302, content_type='text/html')
         r.headers['location'] = '/'
         self.http.side_effect = [r, response(body='<html>login</html>')]
-        with self.assertRaisesRegex(ig.InstagramError, 'INSTAGRAM_COOKIE'):
+        with self.assertLogs(ig.logger, level='WARNING') as logs, self.assertRaisesRegex(ig.InstagramError, 'Повтори запрос позже'):
             await ig.get_instagram_stats(URL)
+        self.assertIn('stage=session_home', ' '.join(logs.output))
         self.assertEqual(self.http.call_count, 2)
         self.assertIsNone(ig._client)
+
+    def test_only_confirmed_login_failures_ask_for_cookies(self):
+        for data in ({'message': 'login_required'}, {'require_login': True, 'data': {}},
+                     {'error_type': 'login_required'}, {'error': 'login_required'},
+                     {'errors': [{'extensions': {'code': 'LOGIN_REQUIRED'}}]}):
+            with self.subTest(data=data), self.assertLogs(ig.logger, level='WARNING'):
+                with self.assertRaisesRegex(ig.InstagramError, 'Обнови cookies'):
+                    ig._read_response(response(data=data), 'profile')
+
+    async def test_session_json_error_uses_signal_even_when_http_ok(self):
+        for signal, expected in [('login_required', 'Обнови cookies'), ('challenge_required', 'проверку')]:
+            self.http.side_effect = [response(data={'message': signal}, content_type='application/json; charset=utf-8')]
+            with self.subTest(signal=signal), self.assertLogs(ig.logger, level='WARNING'):
+                with self.assertRaisesRegex(ig.InstagramError, expected):
+                    await ig.get_instagram_stats(URL)
+                self.assertIsNone(ig._client)
+
+    def test_limit_challenge_and_unknown_are_not_expired_sessions(self):
+        cases = [
+            (429, {'require_login': True}, 'ограничил'),
+            (400, {'message': 'feedback_required'}, 'ограничил'),
+            (200, {'message': 'Please wait a few minutes before you try again.'}, 'ограничил'),
+            (403, {'checkpoint_required': True, 'require_login': True}, 'проверку'),
+            (200, {'message': 'challenge_required'}, 'проверку'),
+            (200, {'errors': [{'message': 'private-secret'}]}, 'статистику'),
+            (401, {}, 'Проверь вход'), (403, {}, 'Проверь вход'), (503, {}, 'статистику'),
+        ]
+        for code, data, expected in cases:
+            with self.subTest(code=code, data=data), self.assertLogs(ig.logger, level='WARNING') as logs:
+                with self.assertRaisesRegex(ig.InstagramError, expected) as error:
+                    ig._read_response(response(code, data=data), 'shortcode')
+                self.assertNotIn('cookies', str(error.exception))
+                self.assertNotIn('private-secret', str(error.exception) + ' '.join(logs.output))
+
+    async def test_reply_shows_login_hint_only_on_login_redirect(self):
+        bot = bot_functions()
+        bot['track_check'] = AsyncMock()
+        for path, expected in (('/accounts/login/', 'Обнови cookies'), ('/challenge/', 'проверку'),
+                               ('/checkpoint/', 'проверку'), ('/', 'Повтори запрос позже')):
+            r = response(302, content_type='text/html')
+            r.headers['location'] = path + '?next=private-secret'
+            self.http.side_effect = [r, r]
+            with self.subTest(path=path), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                with self.assertLogs(ig.logger, level='WARNING') as logs:
+                    text, _, _ = await bot['build_message']([URL])
+                self.assertIn(expected, text)
+                self.assertEqual('Обнови cookies' in text, path == '/accounts/login/')
+                self.assertNotIn('private-secret', text + ' '.join(logs.output))
 
     async def test_missing_cookie_never_starts_http(self):
         with patch.dict(os.environ, {'INSTAGRAM_COOKIE': ''}):
@@ -266,7 +315,7 @@ class InstagramChecks(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(ig.InstagramError) as error:
                     ig._read_response(r, 'shortcode')
             output = str(error.exception) + ' '.join(logs.output)
-            self.assertIn(f'redirect={target}', output)
+            self.assertIn(f'"redirect_target": "{target}"', ' '.join(logs.output))
             self.assertNotIn('private-secret', output)
 
 

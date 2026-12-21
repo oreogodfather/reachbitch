@@ -88,7 +88,36 @@ def _safe_redirect_target(location):
         return 'invalid'
 
 
-def _fail(response, stage, data=None):
+def _failure_hint(status, data, target, session_cleared):
+    """Only explicit login signals warrant asking for replacement cookies."""
+    data = data if isinstance(data, dict) else {}
+    signals = [data.get('message'), data.get('error_type'), data.get('error')]
+    errors = data.get('errors')
+    if isinstance(errors, list):
+        for error in errors:
+            if isinstance(error, dict):
+                signals.append(error.get('message'))
+                if isinstance(error.get('extensions'), dict):
+                    signals.append(error['extensions'].get('code'))
+    codes = {s.strip().lower() for s in signals if isinstance(s, str)}
+    if (target in ('instagram_checkpoint', 'instagram_challenge', 'instagram_consent')
+            or data.get('challenge') or data.get('checkpoint_required') is True
+            or codes & {'challenge_required', 'checkpoint_required', 'consent_required'}):
+        return 'Instagram: пройди проверку аккаунта в приложении и повтори запрос.'
+    if (status == 429 or data.get('spam') is True
+            or codes & {'feedback_required', 'rate_limit_error', 'please wait a few minutes before you try again.'}):
+        return 'Instagram ограничил запросы. Попробуй позже.'
+    if (target == 'instagram_login' or data.get('require_login') is True
+            or 'login_required' in codes or session_cleared):
+        return 'Instagram просит войти заново. Обнови cookies в Render.'
+    if target == 'instagram_home':
+        return 'Instagram перенаправил на главную. Повтори запрос позже.'
+    if status in (401, 403):
+        return f'Instagram отклонил запрос (HTTP {status}). Проверь вход в аккаунт.'
+    return None
+
+
+def _fail(response, stage, data=None, *, session_cleared=False):
     content_type = response.headers.get('content-type', '').split(';', 1)[0].lower()
     if content_type not in (
         'application/json', 'text/html', 'text/plain', 'text/javascript',
@@ -96,31 +125,41 @@ def _fail(response, stage, data=None):
     ):
         content_type = 'other' if content_type else 'missing'
     safe = _safe_error_fields(data)
-    redirect = ''
+    if session_cleared:
+        safe['session_cleared'] = True
+    target = None
     if 300 <= response.status_code < 400:
         target = _safe_redirect_target(response.headers.get('location'))
         safe['redirect_target'] = target
-        redirect = f', redirect={target}'
     logger.warning('instagram_request_failed stage=%s http_status=%s content_type=%s error=%s',
                    stage, response.status_code, content_type, json.dumps(safe, ensure_ascii=False))
+    hint = _failure_hint(response.status_code, data, target, session_cleared)
+    if hint:
+        raise InstagramError(hint)
+    redirect = f', redirect={target}' if target else ''
     raise InstagramError(
         f'Instagram: не удалось получить статистику '
         f'(этап {stage}, HTTP {response.status_code}, {content_type}{redirect}).'
     )
 
 
-def _read_response(response, stage):
+def _json_body(response):
     raw = response.text.lstrip()
     if raw.startswith('for (;;);'):
         raw = raw[9:]
     try:
-        data = json.loads(raw)
+        return json.loads(raw)
     except ValueError:
-        data = None
-    if (response.status_code != 200 or not isinstance(data, dict)
+        return None
+
+
+def _read_response(response, stage, *, session_cleared=False):
+    data = _json_body(response)
+    if (session_cleared or response.status_code != 200 or not isinstance(data, dict)
             or data.get('status') == 'fail' or data.get('error') or data.get('errors')
+            or data.get('require_login') is True or data.get('checkpoint_required') is True
             or not isinstance(data.get('data'), dict)):
-        _fail(response, stage, data)
+        _fail(response, stage, data, session_cleared=session_cleared)
     return data['data']
 
 
@@ -174,17 +213,22 @@ class _InstagramClient:
         # Refresh the page tokens in the existing jar, including server-side cookie rotations.
         reel_url = BASE_URL + '/reels/' + shortcode + '/'
         self.session.headers['referer'] = reel_url
-        response = self._request('GET', reel_url, 'session')
+        stage = 'session'
+        response = self._request('GET', reel_url, stage)
         if (response.status_code == 302
                 and _safe_redirect_target(response.headers.get('location')) == 'instagram_home'
                 and self.session.cookies.get_dict().get('sessionid')):
             # One GET to a fixed origin. Never forward a Location query or follow further redirects.
-            response = self._request('GET', BASE_URL + '/', 'session')
-        if response.status_code != 200:
-            _fail(response, 'session')
+            stage = 'session_home'
+            response = self._request('GET', BASE_URL + '/', stage)
         jar = self.session.cookies.get_dict()
-        if not jar.get('sessionid') or not jar.get('csrftoken') or jar.get('ds_user_id') != self.viewer_id:
-            raise InstagramError('Instagram: вход не подтверждён. Проверь аккаунт и обнови INSTAGRAM_COOKIE.')
+        if response.headers.get('content-type', '').lower().startswith('application/json'):
+            # The bootstrap expects an HTML document. A JSON error may still be HTTP 200.
+            _fail(response, stage, _json_body(response), session_cleared=not jar.get('sessionid'))
+        if response.status_code != 200 or not jar.get('sessionid'):
+            _fail(response, stage, session_cleared=not jar.get('sessionid'))
+        if not jar.get('csrftoken') or jar.get('ds_user_id') != self.viewer_id:
+            raise InstagramError('Instagram: проверь вход и аккаунт, с которого скопированы cookies.')
         tokens = {}
         for name in ('DTSGInitialData', 'LSD'):
             match = re.search(r'"' + name + r'",\[\],\{"token":"([^"\n]+)"', response.text)
@@ -194,7 +238,8 @@ class _InstagramClient:
                 except ValueError:
                     pass
         if not all(tokens.get(name) for name in ('DTSGInitialData', 'LSD')):
-            raise InstagramError('Instagram: сессия не готова. Проверь вход и обнови INSTAGRAM_COOKIE.')
+            logger.warning('instagram_session_incomplete stage=%s', stage)
+            raise InstagramError('Instagram: не удалось подтвердить вход. Повтори запрос позже.')
         self.dtsg = tokens['DTSGInitialData']
         self.lsd = tokens['LSD']
         self.tokens_at = time.monotonic()
@@ -224,7 +269,7 @@ class _InstagramClient:
             'variables': json.dumps(variables), 'fb_dtsg': self.dtsg, 'lsd': self.lsd,
             'jazoest': '2' + str(sum(ord(c) for c in self.dtsg)),
         })
-        return _read_response(response, stage)
+        return _read_response(response, stage, session_cleared=not self.session.cookies.get_dict().get('sessionid'))
 
 
 def _profile_connection(data):
